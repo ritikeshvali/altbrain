@@ -1,0 +1,120 @@
+{
+  "embedder": "lsa:256",
+  "reranker": null,
+  "questions": 50,
+  "configs": {
+    "v1: fixed chunks, dense": {
+      "recall@5": 0.76,
+      "ci95": [
+        0.64,
+        0.88
+      ],
+      "recall@1": 0.54,
+      "mrr@10": 0.629,
+      "by_category": {
+        "exact": 0.882,
+        "symptom": 0.647,
+        "fact": 0.727,
+        "howto": 0.8
+      },
+      "p50_ms": 7.4,
+      "missed": [
+        "q01",
+        "q13",
+        "q19",
+        "q24",
+        "q25",
+        "q26",
+        "q28",
+        "q31",
+        "q36",
+        "q38",
+        "q41",
+        "q50"
+      ]
+    },
+    "sections, dense": {
+      "recall@5": 0.74,
+      "ci95": [
+        0.62,
+        0.86
+      ],
+      "recall@1": 0.48,
+      "mrr@10": 0.568,
+      "by_category": {
+        "exact": 0.882,
+        "symptom": 0.647,
+        "fact": 0.727,
+        "howto": 0.6
+      },
+      "p50_ms": 8.2,
+      "missed": [
+        "q01",
+        "q13",
+        "q19",
+        "q24",
+        "q25",
+        "q26",
+        "q29",
+        "q31",
+        "q36",
+        "q38",
+        "q41",
+        "q47",
+        "q50"
+      ]
+    },
+    "sections, bm25": {
+      "recall@5": 0.88,
+      "ci95": [
+        0.78,
+        0.96
+      ],
+      "recall@1": 0.6,
+      "mrr@10": 0.713,
+      "by_category": {
+        "exact": 1.0,
+        "symptom": 0.824,
+        "fact": 0.818,
+        "howto": 0.8
+      },
+      "p50_ms": 0.9,
+      "missed": [
+        "q19",
+        "q31",
+        "q34",
+        "q36",
+        "q38",
+        "q50"
+      ]
+    },
+    "sections, hybrid": {
+      "recall@5": 0.8,
+      "ci95": [
+        0.68,
+        0.9
+      ],
+      "recall@1": 0.52,
+      "mrr@10": 0.645,
+      "by_category": {
+        "exact": 0.941,
+        "symptom": 0.765,
+        "fact": 0.727,
+        "howto": 0.6
+      },
+      "p50_ms": 9.7,
+      "missed": [
+        "q13",
+        "q19",
+        "q25",
+        "q31",
+        "q34",
+        "q36",
+        "q38",
+        "q41",
+        "q47",
+        "q50"
+      ]
+    }
+  }
+}

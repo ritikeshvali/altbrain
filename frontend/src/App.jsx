@@ -1,6 +1,8 @@
 import React, { useState, useEffect, useCallback } from 'react';
+import OnCall from './OnCall';
+import { api, json, setToken } from './api';
 
-const API_BASE = process.env.REACT_APP_API_URL || 'http://localhost:8000';
+const MAX_GDOCS = 3;
 
 function App() {
   const [collections, setCollections] = useState([]);
@@ -13,6 +15,8 @@ function App() {
   const [loading, setLoading] = useState(false);
   const [activeTab, setActiveTab] = useState('upload');
   const [uploadedFiles, setUploadedFiles] = useState({});
+  const [loadError, setLoadError] = useState(null);
+  const [tokenInput, setTokenInput] = useState('');
 
   useEffect(() => {
     fetchCollections();
@@ -20,17 +24,18 @@ function App() {
 
   const fetchCollections = async () => {
     try {
-      const res = await fetch(`${API_BASE}/collections`);
+      const res = await api('/collections');
       const data = await res.json();
       setCollections(data.collections);
+      setLoadError(null);
     } catch (err) {
-      console.error(err);
+      setLoadError(err);
     }
   };
 
   const fetchDocuments = async (collectionName) => {
     try {
-      const res = await fetch(`${API_BASE}/documents/${collectionName}`);
+      const res = await api(`/documents/${collectionName}`);
       const data = await res.json();
       return data.documents || [];
     } catch (err) {
@@ -51,7 +56,7 @@ function App() {
     if (!window.confirm(`Delete ${filename}?`)) return;
     
     try {
-      await fetch(`${API_BASE}/documents/${collection}?filename=${encodeURIComponent(filename)}`, {
+      await api(`/documents/${collection}?filename=${encodeURIComponent(filename)}`, {
         method: 'DELETE',
       });
       alert('Deleted');
@@ -87,7 +92,7 @@ function App() {
     formData.append('collection', selectedCollections[0]);
 
     try {
-      const res = await fetch(`${API_BASE}/ingest`, {
+      const res = await api('/ingest', {
         method: 'POST',
         body: formData,
       });
@@ -103,7 +108,7 @@ function App() {
   };
 
   const addGdocLink = () => {
-    if (currentGdocLink.trim()) {
+    if (currentGdocLink.trim() && gdocLinks.length < MAX_GDOCS) {
       setGdocLinks([...gdocLinks, currentGdocLink.trim()]);
       setCurrentGdocLink('');
     }
@@ -124,15 +129,7 @@ function App() {
     setResponse('');
 
     try {
-      const res = await fetch(`${API_BASE}/ask`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          query,
-          collections: selectedCollections,
-          gdoc_link: gdocLinks.length > 0 ? gdocLinks[0] : null,
-        }),
-      });
+      const res = await api('/ask', json({ query, collections: selectedCollections, gdoc_links: gdocLinks }));
 
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
@@ -140,15 +137,14 @@ function App() {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
-        const chunk = decoder.decode(value);
+        const chunk = decoder.decode(value, { stream: true });
         setResponse(prev => prev + chunk);
       }
     } catch (err) {
+      // The question stays in the box so it can be sent again.
       setResponse('AltBrain encountered an error: ' + err.message);
     } finally {
       setLoading(false);
-      setQuery('');
-      setGdocLinks([]);
     }
   };
 
@@ -164,6 +160,27 @@ function App() {
         <h1 className="text-3xl font-bold mb-8 text-gray-800">
           AltBrain - Your Second Mind
         </h1>
+
+        {loadError && loadError.status === 401 && (
+          <form
+            onSubmit={(e) => { e.preventDefault(); setToken(tokenInput); fetchCollections(); }}
+            className="bg-white rounded-lg shadow p-6 mb-6 flex gap-2 items-end"
+          >
+            <label className="flex-1 text-sm font-medium">
+              Access token (APP_TOKEN on the server)
+              <input
+                type="password"
+                value={tokenInput}
+                onChange={(e) => setTokenInput(e.target.value)}
+                className="block w-full p-3 mt-1 border rounded-lg focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+            </label>
+            <button className="px-4 py-3 bg-blue-600 text-white rounded-lg hover:bg-blue-700 font-medium">Unlock</button>
+          </form>
+        )}
+        {loadError && loadError.status !== 401 && (
+          <p role="alert" className="mb-6 text-red-600">{loadError.message}</p>
+        )}
 
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           {/* Left Panel */}
@@ -200,7 +217,7 @@ function App() {
                     <input
                       id="fileInput"
                       type="file"
-                      accept=".pdf,.txt,.md,.doc,.docx,.jpg,.jpeg,.png"
+                      accept=".pdf,.docx,.txt,.md"
                       onChange={handleFileSelect}
                       className="w-full text-sm mb-4 file:mr-4 file:py-2 file:px-4 
                         file:rounded file:border-0 file:bg-blue-50 file:text-blue-700 
@@ -220,7 +237,7 @@ function App() {
                       Upload
                     </button>
                     <p className="text-xs text-gray-500 mt-2">
-                      PDF, TXT, MD, DOC, DOCX, JPG, PNG
+                      PDF, DOCX, TXT, MD. Goes to the first ticked collection.
                     </p>
                   </div>
                 ) : (
@@ -307,7 +324,7 @@ function App() {
                     value={currentGdocLink}
                     onChange={(e) => setCurrentGdocLink(e.target.value)}
                     placeholder="Google Doc link (optional)"
-                    className="flex-1 p-3 border rounded-lg 
+                    className="flex-1 min-w-0 p-3 border rounded-lg 
                       focus:outline-none focus:ring-2 focus:ring-blue-500"
                   />
                   <button
@@ -357,6 +374,7 @@ function App() {
               )}
 
             </div>
+            <OnCall />
           </div>
         </div>
       </div>

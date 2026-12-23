@@ -1,0 +1,2 @@
+-r requirements.txt
+sentence-transformers   # cross-encoder reranker and the "local" embedder; pulls in PyTorch

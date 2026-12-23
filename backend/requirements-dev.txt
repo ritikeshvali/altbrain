@@ -1,0 +1,3 @@
+-r requirements.txt
+scikit-learn==1.9.1   # the offline "lsa" embedder used by CI
+pytest==9.2.0
