@@ -1,7 +1,6 @@
 from pka_core import MultiCollectionPKA
 import os
 from dotenv import load_dotenv
-import json
 
 load_dotenv()
 api_key = os.getenv("OPENAI_API_KEY")
@@ -18,11 +17,11 @@ for coll_info in collections:
     print("-" * 80)
     
     try:
-        coll = pka.chroma_client.get_collection(coll_name, embedding_function=pka.embedding_function)
+        coll = pka.chroma_client.get_collection(coll_name, embedding_function=None)
         data = coll.get(include=["embeddings", "metadatas", "documents"])
         
         print(f"Total embeddings: {len(data['embeddings'])}")
-        print(f"Embedding dimension: {len(data['embeddings'][0]) if data['embeddings'] else 'N/A'}")
+        print(f"Embedding dimension: {len(data['embeddings'][0]) if len(data['embeddings']) else 'N/A'}")
         
         for i, emb in enumerate(data['embeddings']):
             source = data['metadatas'][i].get('source', 'unknown')
@@ -32,7 +31,7 @@ for coll_info in collections:
             print(f"      ID: {data['ids'][i]}")
             print(f"      Snippet: {doc_snippet}...")
             print(f"      Embedding dims: {len(emb)}")
-            print(f"      First 10 values: {[round(x, 4) for x in emb[:10]]}")
+            print(f"      First 10 values: {[round(float(x), 4) for x in emb[:10]]}")
             
     except Exception as e:
         print(f"Error reading collection: {e}")

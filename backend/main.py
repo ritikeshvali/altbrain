@@ -1,185 +1,183 @@
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Query, Request
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
-from typing import List, Optional
-import os
-import sqlite3
-from pathlib import Path
-from dotenv import load_dotenv
-from urllib.parse import unquote
-from pka_core import MultiCollectionPKA
-from query_router import QueryRouter
-from gdoc_fetcher import GoogleDocFetcher
-import secrets
-import re
+import hmac
 import logging
-from slowapi import Limiter
+import os
+import re
+import tempfile
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+load_dotenv()   # before the altbrain imports, which read DATA_DIR
+
+from fastapi import Depends, FastAPI, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
+from slowapi import Limiter, _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
 
-load_dotenv()
+from altbrain import DATA_DIR
+from altbrain.extract import Unreadable, Unsupported
+from altbrain.oncall import OnCall
+from gdoc_fetcher import GoogleDocFetcher
+from pka_core import MultiCollectionPKA, UnknownCollection
+from query_router import QueryRouter
 
-app = FastAPI(title="AltBrain - Your Second Mind")
-
-# Rate limiting
-limiter = Limiter(key_func=get_remote_address)
-app.state.limiter = limiter
-
-allowed_origins = [
-    "http://localhost:3000",
-    "http://localhost:5173",
-    os.getenv("FRONTEND_URL", "http://localhost:3000")
-]
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=allowed_origins,
-    allow_methods=["GET", "POST", "DELETE"],
-    allow_credentials=False,
-    allow_headers=["*"],
-)
+log = logging.getLogger("altbrain")
+MAX_FILE_SIZE = 10 * 1024 * 1024
+MAX_GDOCS = 3
 
 api_key = os.getenv("OPENAI_API_KEY")
 if not api_key:
     raise RuntimeError("OPENAI_API_KEY not set in .env")
 
-pka = MultiCollectionPKA(api_key)
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+pka = MultiCollectionPKA(api_key, db_path=str(DATA_DIR / "pka.db"))
 router = QueryRouter(api_key)
 gdoc_fetcher = GoogleDocFetcher()
+oncall = OnCall(pka.chroma_client, pka.embedder, pka.reranker, api_key)
 
-# File size limit (10MB)
-MAX_FILE_SIZE = 10 * 1024 * 1024
+
+def require_token(request: Request) -> None:
+    """Every data route needs APP_TOKEN. Without one set, only this machine may call the API,
+    so a forgotten setting fails closed instead of exposing the documents."""
+    token = os.getenv("APP_TOKEN", "")
+    if not token:
+        if request.client and request.client.host in {"127.0.0.1", "::1"}:
+            return
+        raise HTTPException(status_code=503, detail="APP_TOKEN is not set on the server")
+    sent = request.headers.get("authorization", "").removeprefix("Bearer ")
+    if not hmac.compare_digest(sent.encode(), token.encode()):
+        raise HTTPException(status_code=401, detail="Wrong or missing access token")
+
+
+app = FastAPI(title="AltBrain - Your Second Mind")
+data = Depends(require_token)
+
+limiter = Limiter(key_func=get_remote_address)
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:3000", "http://localhost:5173", os.getenv("FRONTEND_URL", "http://localhost:3000")],
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_credentials=False,
+    allow_headers=["Authorization", "Content-Type"],
+)
+
+
+@app.exception_handler(UnknownCollection)
+async def unknown_collection(_: Request, exc: UnknownCollection):
+    return JSONResponse(status_code=404, content={"detail": f"No collection named {exc}"})
+
 
 class AskRequest(BaseModel):
-    query: str
-    collections: List[str]
-    gdoc_link: Optional[str] = None
+    query: str = Field(min_length=1, max_length=4000)
+    collections: list[str]
+    gdoc_links: list[str] = Field(default=[], max_length=MAX_GDOCS)
+
+
+class DiagnoseRequest(BaseModel):
+    alert: str = Field(min_length=3, max_length=4000)
 
 
 class CreateCollectionRequest(BaseModel):
+    # Chroma's own rule: 3 or more characters, starting and ending with a letter or digit.
     name: str
-    description: str
+    description: str = Field(default="", max_length=500)
 
 
 @app.get("/")
 async def root():
-    return {"status": "PKA API Running"}
+    return {"status": "ok"}
 
 
-@app.get("/collections")
-async def list_collections():
+@app.get("/collections", dependencies=[data])
+def list_collections():
     return {"collections": pka.list_collections()}
 
 
-@app.post("/collections")
-async def create_collection(req: CreateCollectionRequest):
-    if not re.match(r'^[a-zA-Z0-9_-]{1,50}$', req.name):
-        raise HTTPException(status_code=400, detail="Invalid collection name")
-    pka.create_collection(req.name, req.description)
+@app.post("/collections", dependencies=[data])
+def create_collection(req: CreateCollectionRequest):
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{1,48}[a-zA-Z0-9]", req.name):
+        raise HTTPException(status_code=400, detail="Use 3 to 50 letters, digits, - or _, starting and ending with a letter or digit")
+    try:
+        pka.create_collection(req.name, req.description)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     return {"status": "created", "name": req.name}
 
 
-@app.delete("/collections/{name}")
-async def delete_collection(name: str):
+@app.delete("/collections/{name}", dependencies=[data])
+def delete_collection(name: str):
     pka.delete_collection(name)
     return {"status": "deleted"}
 
 
-@app.post("/ingest")
-@limiter.limit("5/minute")
+@app.post("/ingest", dependencies=[data])
+@limiter.limit("20/minute")
 async def ingest_file(request: Request, file: UploadFile = File(...), collection: str = Form(...)):
-    # File size check
-    if file.size and file.size > MAX_FILE_SIZE:
-        raise HTTPException(status_code=413, detail="File too large (max 10MB)")
-    
-    upload_dir = Path("uploads")
-    upload_dir.mkdir(exist_ok=True)
-    
-    safe_filename = secrets.token_hex(8) + "_" + Path(file.filename).name
-    file_path = upload_dir / safe_filename
-    with open(file_path, "wb") as f:
-        f.write(await file.read())
-    
-    try:
-        result = pka.ingest_document(str(file_path), collection)
-        return {
-            "status": "success",
-            "filename": file.filename,
-            "collection": collection,
-            "chunks": result["chunks"]
-        }
-    except Exception as e:
-        logger = logging.getLogger(__name__)
-        logger.error(f"Error: {e}", exc_info=True) 
-        raise HTTPException(status_code=500, detail="Internal server error")
+    name = Path((file.filename or "").replace("\\", "/")).name
+    body = await file.read(MAX_FILE_SIZE + 1)
+    if len(body) > MAX_FILE_SIZE:
+        raise HTTPException(status_code=413, detail="File too large (max 10 MB)")
+    # The parsers want a path. The copy is gone as soon as the text is indexed.
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / f"upload{Path(name).suffix.lower()}"
+        path.write_bytes(body)
+        try:
+            result = await run_in_threadpool(pka.ingest_document, str(path), collection, name)
+        except Unsupported as e:
+            raise HTTPException(status_code=415, detail=str(e))
+        except Unreadable as e:
+            raise HTTPException(status_code=422, detail=str(e))
+    return {"status": "success", "filename": name, "collection": collection, "chunks": result["chunks"]}
 
-@app.post("/ask")
+
+@app.post("/ask", dependencies=[data])
 @limiter.limit("10/minute")
 async def ask_question(request: Request, req: AskRequest):
+    context = await run_in_threadpool(pka.search_multi_collection, req.query, req.collections, 5)
     try:
-        persistent_results = pka.search_multi_collection(
-            query=req.query,
-            collections=req.collections,
-            n_results=10
-        )
-        
-        temp_context = None
-        if req.gdoc_link:
-            temp_context = await gdoc_fetcher.fetch_and_embed(req.gdoc_link)
-        
-        async def generate():
-            async for chunk in router.synthesize_answer(
-                query=req.query,
-                persistent_context=persistent_results,
-                temp_context=temp_context
-            ):
-                yield chunk
-        
-        return StreamingResponse(generate(), media_type="text/plain")
+        docs = [await gdoc_fetcher.fetch_content(link) for link in req.gdoc_links]
     except Exception as e:
-        logger = logging.getLogger(__name__)
-        logger.error(f"Error: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail="Internal server error")
+        log.warning("google doc fetch failed: %s", e)
+        raise HTTPException(status_code=400, detail="Could not read a Google Doc. Check that the link is right and "
+                                                    "sharing is set to anyone with the link.")
+    extra = {"content": "\n\n".join(docs)} if docs else None
+
+    async def generate():
+        try:
+            async for piece in router.synthesize_answer(req.query, context, extra):
+                yield piece
+        except Exception:   # the 200 is already sent, so the reader has to be told in the text
+            log.exception("answer failed")
+            yield "\n\n[The answer stopped because of a server error. Try again.]"
+    return StreamingResponse(generate(), media_type="text/plain")
 
 
-@app.get("/documents/{collection}")
-async def list_documents(collection: str):
+@app.post("/diagnose", dependencies=[data])
+@limiter.limit("5/minute")
+def diagnose_alert(request: Request, req: DiagnoseRequest):
+    """Run the on-call agent. A plain def, so FastAPI runs it in a worker thread."""
+    return oncall.diagnose(req.alert).to_dict()
+
+
+@app.get("/documents/{collection}", dependencies=[data])
+def list_documents(collection: str):
     return {"collection": collection, "documents": pka.list_documents(collection)}
 
 
-@app.delete("/documents/{collection}")
-async def delete_document(collection: str, filename: str = Query(...)):
-    # URL decode filename
-    filename = unquote(filename)
-    
-    # Delete from ChromaDB
-    try:
-        coll = pka.chroma_client.get_collection(collection, embedding_function=pka.embedding_function)
-        all_data = coll.get(include=["metadatas"])
-        
-        ids_to_delete = [
-            all_data['ids'][i] 
-            for i, meta in enumerate(all_data['metadatas'])
-            if meta.get('source') == filename
-        ]
-        
-        if ids_to_delete:
-            coll.delete(ids=ids_to_delete)
-            print(f"Deleted {len(ids_to_delete)} chunks")
-    except Exception as e:
-        print(f"ChromaDB delete error: {e}")
-    
-    # Delete from SQLite
-    conn = sqlite3.connect(pka.db_path)
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM documents WHERE filename = ?", (filename,))
-    deleted_rows = cursor.rowcount
-    conn.commit()
-    conn.close()
-    
-    print(f"Deleted from SQLite: {deleted_rows} rows")
+@app.delete("/documents/{collection}", dependencies=[data])
+def delete_document(collection: str, filename: str = Query(...)):
+    if not pka.delete_document(collection, filename):
+        raise HTTPException(status_code=404, detail="Document not found")
     return {"status": "deleted", "filename": filename}
+
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    # Local runs stay on this machine unless a token is set.
+    uvicorn.run(app, host="0.0.0.0" if os.getenv("APP_TOKEN") else "127.0.0.1", port=int(os.getenv("PORT", "8000")))

@@ -1,0 +1,1 @@
+{"config": "sections, hybrid", "embedder": "lsa:256", "recall@5": 0.80}
